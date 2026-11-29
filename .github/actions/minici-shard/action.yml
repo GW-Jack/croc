@@ -84,6 +84,13 @@ runs:
       shell: bash
       run: echo "MINICI_BUILD_RUNNER_IMAGE=$(cat .zig-cache/minici-build-runner-image)" >> "$GITHUB_ENV"
 
+    # Cache-miss probe: marks the cache as restored and re-stamped, so the
+    # probe after the run collects only the manifests this shard wrote.
+    - name: Mark the restored cache (cache-miss probe)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: touch "${RUNNER_TEMP:?}/minici-cache-probe-start"
+
     # A composite step names its shell, so the run step comes in the shells a
     # workflow `run:` step defaults to: PowerShell on Windows, bash elsewhere.
     # The same configuration options as the jobs MiniCI runs
@@ -208,6 +215,24 @@ runs:
                     shutil.copy2(report, output / (str(index) + "-" + report.name))
                     print("Collected " + str(report))
         PYTHON
+
+    # Cache-miss probe: this machine's description and every manifest and
+    # generated `builtin.zig` the shard wrote, uploaded with the report. A
+    # step `build-ci` built that misses here writes a manifest under another
+    # key, and comparing it with the build job's says which input differs.
+    - name: Collect the shard's new cache manifests (cache-miss probe)
+      if: always() && runner.os == 'Linux'
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -uo pipefail
+        out="$GITHUB_WORKSPACE/zig-out/minici/cache-probe"
+        mkdir -p "$out"
+        bash ci/cache_probe_machine.sh > "$out/machine.txt" 2>&1
+        cd "${ZIG_LOCAL_CACHE_DIR:-$GITHUB_WORKSPACE/.zig-cache}"
+        find h b -type f -newer "${RUNNER_TEMP:?}/minici-cache-probe-start" -print0 |
+          tar --null -T - -cf - | zstd -q -o "$out/new-manifests.tar.zst"
+        ls -la "$out"
 
     # Uploaded for passing shards too: each phase's log ends with the
     # `zig build --summary all` tree, the only record of which steps the
