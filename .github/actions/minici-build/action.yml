@@ -90,6 +90,14 @@ runs:
       shell: bash
       run: printf '%s/%s\n' "${ImageOS:?}" "${ImageVersion:?}" > .zig-cache/minici-build-runner-image
 
+    # Cache-miss probe: what this machine tells a native-target cache key, to
+    # compare with the shard machines' (see the probe in `minici-shard`).
+    - name: Describe the build machine (cache-miss probe)
+      if: runner.os == 'Linux'
+      continue-on-error: true
+      shell: bash
+      run: bash ci/cache_probe_machine.sh
+
     # Each shard gets an artifact of its own, holding only what its `zig
     # build` commands read: their configurations, the manifests and entries
     # of the cached steps in their graphs, the files those record as
