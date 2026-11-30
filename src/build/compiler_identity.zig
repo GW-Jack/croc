@@ -5,12 +5,18 @@
 //! The build stages the declared source tree and passes every extra file with
 //! a stable logical name. Absolute paths, timestamps, and Git state are absent
 //! from the digest. The tool's Run step must declare those inputs as well.
+//! With `--dep-file`, the tool lists every source it read, in sorted order,
+//! as a Make depfile, for a Run step that reads a directory it cannot declare
+//! file by file.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const NamedFile = struct { name: []const u8, path: []const u8 };
+/// A file under the source root: its path for opening, and the name with `/`
+/// separators that the digest and the sort order use.
+const SourceFile = struct { path: []const u8, name: []u8 };
 
 /// Hash declared source, toolchain, dependency, and semantic option inputs.
 pub fn main(init: std.process.Init) !void {
@@ -19,6 +25,7 @@ pub fn main(init: std.process.Init) !void {
     var source_root: ?[]const u8 = null;
     var zig_exe: ?[]const u8 = null;
     var output: ?[]const u8 = null;
+    var dep_file: ?[]const u8 = null;
     var files: std.ArrayList(NamedFile) = .empty;
     var options: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
@@ -35,6 +42,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, flag, "--output")) {
             if (output != null) return error.DuplicateArgument;
             output = args[i];
+        } else if (std.mem.eql(u8, flag, "--dep-file")) {
+            if (dep_file != null) return error.DuplicateArgument;
+            dep_file = args[i];
         } else if (std.mem.eql(u8, flag, "--option")) {
             try options.append(allocator, args[i]);
         } else if (std.mem.eql(u8, flag, "--file")) {
@@ -44,9 +54,13 @@ pub fn main(init: std.process.Init) !void {
         } else return error.UnknownArgument;
         i += 1;
     }
-    var root = try std.Io.Dir.cwd().openDir(init.io, source_root orelse return error.MissingSourceRoot, .{ .iterate = true });
+    const source_root_path = source_root orelse return error.MissingSourceRoot;
+    const output_path = output orelse return error.MissingOutput;
+    var root = try std.Io.Dir.cwd().openDir(init.io, source_root_path, .{ .iterate = true });
     defer root.close(init.io);
-    const digest = try identity(allocator, init.io, root, zig_exe orelse return error.MissingZigExecutable, files.items, options.items);
+    const sources = try sortedSources(allocator, init.io, root);
+    const digest = try identity(allocator, init.io, root, sources, zig_exe orelse return error.MissingZigExecutable, files.items, options.items);
+    if (dep_file) |path| try writeDepFile(allocator, init.io, path, source_root_path, sources);
     var out: std.Io.Writer.Allocating = .init(init.gpa);
     defer out.deinit();
     try out.writer.writeAll("//! Generated compiler compatibility identity.\n\n");
@@ -57,7 +71,7 @@ pub fn main(init: std.process.Init) !void {
     try out.writer.writeAll(" };\n");
     const hex = std.fmt.bytesToHex(digest, .lower);
     try out.writer.print("pub const compiler_compatibility_id = \"{s}\";\n", .{hex});
-    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = output orelse return error.MissingOutput, .data = out.written() });
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = output_path, .data = out.written() });
 }
 
 fn lessString(_: void, left: []const u8, right: []const u8) bool {
@@ -81,7 +95,7 @@ fn count(hasher: *Sha256, value: usize) void {
     hasher.update(&bytes);
 }
 
-fn fileDigest(allocator: Allocator, io: std.Io, directory: std.Io.Dir, path: []const u8) ![32]u8 {
+fn fileDigest(allocator: Allocator, io: std.Io, directory: std.Io.Dir, path: []const u8) std.Io.Dir.ReadFileAllocError![32]u8 {
     const contents = try directory.readFileAlloc(io, path, allocator, .unlimited);
     defer allocator.free(contents);
     var digest: [32]u8 = undefined;
@@ -89,22 +103,21 @@ fn fileDigest(allocator: Allocator, io: std.Io, directory: std.Io.Dir, path: []c
     return digest;
 }
 
-fn identity(allocator: Allocator, io: std.Io, root: std.Io.Dir, zig_exe: []const u8, files: []NamedFile, options: [][]const u8) ![32]u8 {
-    var hasher = Sha256.init(.{});
-    field(&hasher, "roc-compiler-compatibility-v1");
-    field(&hasher, @import("builtin").zig_version_string);
-    field(&hasher, &try fileDigest(allocator, io, .cwd(), zig_exe));
-
-    var paths: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (paths.items) |path| allocator.free(path);
-        paths.deinit(allocator);
-    }
+/// Every regular file under `root`, sorted by its `/`-separated name. Relative
+/// names participate in the identity so membership and renames invalidate the
+/// cache too, and the sort makes the order the same on every host platform.
+fn sortedSources(allocator: Allocator, io: std.Io, root: std.Io.Dir) SourceWalkError![]SourceFile {
+    var sources: std.ArrayList(SourceFile) = .empty;
     var walker = try root.walk(allocator);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
         switch (entry.kind) {
-            .file => try paths.append(allocator, try allocator.dupe(u8, entry.path)),
+            .file => {
+                const path = try allocator.dupe(u8, entry.path);
+                const name = try allocator.dupe(u8, path);
+                std.mem.replaceScalar(u8, name, '\\', '/');
+                try sources.append(allocator, .{ .path = path, .name = name });
+            },
             .directory => {},
             .block_device,
             .character_device,
@@ -118,27 +131,25 @@ fn identity(allocator: Allocator, io: std.Io, root: std.Io.Dir, zig_exe: []const
             => return error.NonRegularSourceInput,
         }
     }
-    // Relative names participate in the identity so membership and renames
-    // invalidate the cache too. Sort normalized names on every host platform.
-    const SourceFile = struct { path: []const u8, name: []u8 };
-    var sources: std.ArrayList(SourceFile) = .empty;
-    defer {
-        for (sources.items) |source| allocator.free(source.name);
-        sources.deinit(allocator);
-    }
-    for (paths.items) |path| {
-        const name = try allocator.dupe(u8, path);
-        std.mem.replaceScalar(u8, name, '\\', '/');
-        try sources.append(allocator, .{ .path = path, .name = name });
-    }
     std.mem.sort(SourceFile, sources.items, {}, struct {
         fn less(_: void, left: SourceFile, right: SourceFile) bool {
             return std.mem.lessThan(u8, left.name, right.name);
         }
     }.less);
+    return sources.toOwnedSlice(allocator);
+}
+
+const SourceWalkError = std.Io.Dir.SelectiveWalker.Error || std.Io.Dir.OpenError || error{NonRegularSourceInput};
+
+fn identity(allocator: Allocator, io: std.Io, root: std.Io.Dir, sources: []const SourceFile, zig_exe: []const u8, files: []NamedFile, options: [][]const u8) IdentityError![32]u8 {
+    var hasher = Sha256.init(.{});
+    field(&hasher, "roc-compiler-compatibility-v1");
+    field(&hasher, @import("builtin").zig_version_string);
+    field(&hasher, &try fileDigest(allocator, io, .cwd(), zig_exe));
+
     field(&hasher, "source-files");
-    count(&hasher, sources.items.len);
-    for (sources.items) |source| {
+    count(&hasher, sources.len);
+    for (sources) |source| {
         field(&hasher, source.name);
         field(&hasher, &try fileDigest(allocator, io, root, source.path));
     }
@@ -156,6 +167,106 @@ fn identity(allocator: Allocator, io: std.Io, root: std.Io.Dir, zig_exe: []const
     std.mem.sort([]const u8, options, {}, lessString);
     for (options) |option| field(&hasher, option);
     return hasher.finalResult();
+}
+
+const IdentityError = std.Io.Dir.ReadFileAllocError || error{DuplicateFileIdentity};
+
+/// Write a Make depfile naming every source under `source_root`, in the order
+/// of `sources`. Zig adds a depfile's paths to the Run step's cache manifest
+/// in the order listed, and the manifest's digest names the output directory,
+/// so the sorted order keeps that directory the same on every machine. Zig
+/// ignores the target, so it is a fixed name rather than the output path.
+fn writeDepFile(allocator: Allocator, io: std.Io, path: []const u8, source_root: []const u8, sources: []const SourceFile) DepFileError!void {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try out.writer.writeAll("compiler_identity:");
+    for (sources) |source| {
+        try out.writer.writeAll(" \\\n  ");
+        try writeDepPath(&out.writer, try std.fs.path.join(allocator, &.{ source_root, source.path }));
+    }
+    try out.writer.writeAll("\n");
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
+}
+
+const DepFileError = std.Io.Dir.WriteFileError || std.Io.Writer.Error || Allocator.Error || error{UnrepresentableDepFilePath};
+
+/// Write a prerequisite path the way Zig's `DepTokenizer` reads it back. In a
+/// prerequisite only `\ ` is an escape, for a space; every other byte, `#`,
+/// `$` and Windows backslashes included, stands for itself. A line break or a
+/// tab ends a prerequisite, and a backslash before a space would read as that
+/// escape, so a path holding either has no depfile spelling.
+fn writeDepPath(writer: *std.Io.Writer, path: []const u8) DepFileError!void {
+    for (path, 0..) |byte, index| switch (byte) {
+        ' ' => {
+            if (index > 0 and path[index - 1] == '\\') return error.UnrepresentableDepFilePath;
+            try writer.writeAll("\\ ");
+        },
+        '\n', '\r', '\t' => return error.UnrepresentableDepFilePath,
+        else => try writer.writeByte(byte),
+    };
+}
+
+test "sources come back sorted by name whatever order the directory lists them in" {
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Created out of order; `.` sorts before `/`, so a.zig precedes a/c.zig.
+    for ([_][]const u8{ "b.zig", "a/c.zig", "a.zig", "a/b/d.zig" }) |path| {
+        if (std.fs.path.dirname(path)) |dir| try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = path });
+    }
+    const sources = try sortedSources(arena.allocator(), io, tmp.dir);
+    const expected = [_][]const u8{ "a.zig", "a/b/d.zig", "a/c.zig", "b.zig" };
+    try std.testing.expectEqual(expected.len, sources.len);
+    for (expected, sources) |name, source| try std.testing.expectEqualStrings(name, source.name);
+}
+
+test "a depfile path reads back through Zig's tokenizer" {
+    const gpa = std.testing.allocator;
+    const paths = [_][]const u8{ "/opt/zig/lib/std/std.zig", "/a dir/with #hash/$dollar.zig", "C:\\zig\\lib\\c.zig" };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try out.writer.writeAll("compiler_identity:");
+    for (paths) |path| {
+        try out.writer.writeAll(" \\\n  ");
+        try writeDepPath(&out.writer, path);
+    }
+    try out.writer.writeAll("\n");
+    var tokens: std.Build.Cache.DepTokenizer = .{ .bytes = out.written() };
+    var resolved: std.ArrayList(u8) = .empty;
+    defer resolved.deinit(gpa);
+    try std.testing.expect(tokens.next().? == .target);
+    for (paths) |path| {
+        const token = tokens.next().?;
+        resolved.clearRetainingCapacity();
+        switch (token) {
+            .prereq => |bytes| try resolved.appendSlice(gpa, bytes),
+            .prereq_must_resolve => try token.resolve(gpa, &resolved),
+            .target,
+            .target_must_resolve,
+            .incomplete_quoted_prerequisite,
+            .incomplete_target,
+            .invalid_target,
+            .bad_target_escape,
+            .expected_dollar,
+            .continuation_eol,
+            .incomplete_escape,
+            .expected_colon,
+            => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqualStrings(path, resolved.items);
+    }
+    try std.testing.expect(tokens.next() == null);
+}
+
+test "a depfile path refuses what the tokenizer cannot read back" {
+    var buffer: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try std.testing.expectError(error.UnrepresentableDepFilePath, writeDepPath(&writer, "a\nb"));
+    try std.testing.expectError(error.UnrepresentableDepFilePath, writeDepPath(&writer, "a\tb"));
+    try std.testing.expectError(error.UnrepresentableDepFilePath, writeDepPath(&writer, "a\\ b"));
 }
 
 test "length-delimited fields distinguish ambiguous input concatenation" {

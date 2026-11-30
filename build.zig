@@ -8127,9 +8127,21 @@ fn compilerIdentityModule(b: *std.Build, source: DependencySource, tracy_path: ?
     // Zig's executable and version do not identify a locally modified standard
     // library. Its independent cached stage tracks all contents, including an
     // explicit --zig-lib, and is reused when production sources change.
-    const toolchain_inputs = b.addWriteFiles();
-    _ = toolchain_inputs.addCopyDirectory(std.Build.LazyPath.zig_lib, "lib", .{});
-    const toolchain_digest = compilerInputDigest(b, tool, toolchain_inputs.getDirectory(), "toolchain_identity.zig");
+    //
+    // The tool reads the library in place and names every file it read in a
+    // depfile, in sorted order, which Zig records as this stage's inputs. A
+    // `WriteFiles` copy would not do: Zig 0.17.1 keys a copied directory on
+    // its files in readdir order, which differs between machines that unpack
+    // the same Zig. The copy's cache path, and through it the paths of this
+    // digest and of compiler_identity.zig, would then differ too, and every
+    // module importing build_options would rebuild on a MiniCI shard that
+    // restored `build-ci`'s cache. Configure time cannot list the library in
+    // sorted order itself, since it does not know where the library is.
+    const toolchain_run = compilerIdentityRun(b, tool, std.Build.LazyPath.zig_lib);
+    toolchain_run.addArgs(&.{ "--option", "input-stage=toolchain_identity.zig", "--dep-file" });
+    _ = toolchain_run.addDepFileOutputArg2("toolchain_identity.d", .{});
+    toolchain_run.addArg("--output");
+    const toolchain_digest = toolchain_run.addOutputFileArg("toolchain_identity.zig");
     // Source dependency archives are pinned by this manifest; content of
     // repository-local dependencies above participates directly as well.
     _ = inputs.addCopyFile(b.path("build.zig"), "build.zig");
