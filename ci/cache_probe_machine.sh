@@ -27,6 +27,10 @@ echo | cc -E -Wp,-v - 2>&1 | sed -n '/#include <...>/,/End of search/p'
 section glibc
 ldd --version 2>&1 | head -n 1
 
+section git
+cat "${GITHUB_WORKSPACE:-.}/.git/HEAD"
+git -C "${GITHUB_WORKSPACE:-.}" rev-parse HEAD
+
 section zig
 zig env
 
